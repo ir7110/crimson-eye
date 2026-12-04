@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Eye - Crimson</title>
+<style>
+:root{--bg:#050304;--red:#d01a2a;--dim:#5a0b12;--ink:#e8e0dc}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);overflow:hidden;
+  font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;touch-action:none;-webkit-user-select:none;user-select:none}
+#c{position:fixed;inset:0;width:100%;height:100%;display:block}
+#hud{position:fixed;top:max(10px,env(safe-area-inset-top));left:12px;direction:ltr;
+  font:11px/1.45 ui-monospace,Menlo,Consolas,monospace;color:#c9c2bf;opacity:.85;pointer-events:none;white-space:pre}
+@media(max-width:600px){#hud{font-size:9px;max-width:calc(100vw - 120px);white-space:pre-wrap}}
+#hud b{color:var(--red);font-weight:400}
+#panel{position:fixed;left:50%;transform:translateX(-50%);bottom:max(14px,env(safe-area-inset-bottom));
+  display:flex;flex-wrap:wrap;gap:8px;justify-content:center;align-items:center;width:min(560px,94vw)}
+button{font:600 15px system-ui,-apple-system,Tahoma,sans-serif;min-height:44px;padding:0 16px;border-radius:12px;
+  border:1px solid #6b1119;background:rgba(20,4,6,.82);color:var(--ink);cursor:pointer;backdrop-filter:blur(6px)}
+button.main{background:var(--red);border-color:var(--red);color:#fff}
+button:focus-visible{outline:2px solid #fff;outline-offset:2px}
+button[hidden]{display:none}
+label.sens{display:flex;align-items:center;gap:6px;font-size:13px;background:rgba(20,4,6,.82);border:1px solid #6b1119;
+  border-radius:12px;padding:0 12px;min-height:44px}
+label.sens[hidden]{display:none}
+input[type=range]{width:90px;accent-color:var(--red)}
+#msg{width:100%;text-align:center;font-size:13px;color:#d8cfcc;min-height:18px;text-shadow:0 1px 3px #000}
+#cam{position:fixed;top:max(10px,env(safe-area-inset-top));right:12px;width:96px;border-radius:10px;border:1px solid #6b1119;
+  transform:scaleX(-1);opacity:.9;display:none;background:#000}
+#cam.show{display:block}
+</style>
+<style>#panel,#cam{display:none!important}html,body{cursor:default}</style>
+</head>
+<body>
+<canvas id="c" dir="ltr"></canvas>
+<div id="hud"></div>
+<video id="cam" playsinline muted></video>
+<div id="panel">
+  <div id="msg">حرّك الماوس أو إصبعك — أو شغّل الكاميرا وخلّ العين تلحق عيونك</div>
+  <button id="btnCam" class="main">شغّل الكاميرا</button>
+  <button id="btnCal" hidden>توسيط النظرة</button>
+  <button id="btnPrev" hidden>إخفاء الكاميرا</button>
+  <button id="btnFlip" hidden>عكس الاتجاه</button>
+  <label class="sens" id="sensWrap" hidden>الحساسية <input id="sens" type="range" min="0.5" max="2.5" step="0.1" value="1.3"></label>
+</div>
+
+<script>
+{
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const hud = document.getElementById('hud'), msg = document.getElementById('msg');
+const video = document.getElementById('cam');
+const RAMP = " .`:-=+*cxoa#%&@";
+const TONES = ['#3d070c', '#8f111d', '#d01a2a', '#f05a62', '#f4ece8', '#8e8582'];
+const FM_VER = '0.4.1633559619';
+
+let W = 0, H = 0, C = 0, R = 0, fs = 0, cw = 0, dpr = 1;
+function resize(){
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  cv.width = W * dpr; cv.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  C = W < 600 ? 96 : 168;
+  cw = W / C; fs = cw / 0.6;
+  R = Math.ceil(H / fs);
+  ctx.font = `${fs}px ui-monospace, Menlo, Consolas, "Courier New", monospace`;
+  ctx.textBaseline = 'top'; ctx.textAlign = 'left'; ctx.direction = 'ltr';
+}
+addEventListener('resize', resize); resize();
+
+/* ---------- state ---------- */
+const st = {
+  yaw: 0, pitch: 0, tYaw: 0, tPitch: 0,
+  pupil: 1, tPupil: 1, lid: 1, blinkT: -1, nextBlink: 2.5,
+  glitch: 0, threat: 0, lastInput: -10, src: 'IDLE',
+  userBlink: false, mouth: 0, mx: 0, my: 0
+};
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const now = () => performance.now() / 1000;
+
+function pointAt(x, y){
+  st.mx = x; st.my = y;
+  st.tYaw = clamp((x - W / 2) / (W * 0.5) * 0.75, -0.75, 0.75);
+  st.tPitch = clamp((y - H * 0.46) / (H * 0.5) * 0.55, -0.55, 0.55);
+  const d = Math.hypot(x - W / 2, y - H * 0.46) / Math.min(W, H);
+  st.tPupil = 0.75 + d * 0.9;
+  st.lastInput = now(); if (!cam.on) st.src = 'MOUSE';
+}
+addEventListener('pointermove', e => { if (!cam.on) pointAt(e.clientX, e.clientY); });
+addEventListener('pointerdown', e => { if (!cam.on) { pointAt(e.clientX, e.clientY); st.glitch = 0.6; } });
+
+/* ---------- renderer ---------- */
+function frac(v){ return v - Math.floor(v); }
+function hash(x, y){ return frac(Math.sin(x * 127.1 + y * 311.7) * 43758.5453); }
+
+function render(t){
+  ctx.fillStyle = '#050304'; ctx.fillRect(0, 0, W, H);
+  const cx = W / 2, cy = H * 0.46;
+  const S = W < 600 ? Math.min(W * 0.56, H * 0.5) : Math.min(W * 0.47, H * 0.62);        // half eye width in px
+  const yaw = st.yaw, pitch = st.pitch;
+  const gx = Math.sin(yaw) * Math.cos(pitch), gy = Math.sin(pitch), gz = Math.cos(yaw) * Math.cos(pitch);
+  // basis perpendicular to gaze for iris texture
+  let e1x = gz, e1z = -gx; const l1 = Math.hypot(e1x, e1z) || 1; e1x /= l1; e1z /= l1;
+  const e2x = gy * e1z, e2y = gz * e1x - gx * e1z, e2z = -gy * e1x;
+  const lid = st.lid, pupR = 0.2 * st.pupil, irisR = 0.43;
+  const cosIris = Math.cos(irisR), cosPup = Math.cos(pupR), cosLimb = Math.cos(irisR - 0.06);
+  const lidShift = pitch * 0.18;
+  const gl = st.glitch;
+
+  const rows = TONES.map(() => new Array(R));
+  const shiftRow = new Int8Array(R);
+  for (let j = 0; j < R; j++){
+    if (gl > 0.05 && hash(j, Math.floor(t * 18)) < gl * 0.25) shiftRow[j] = Math.round((hash(j * 3.1, t) - 0.5) * 14 * gl);
+  }
+  const tf = Math.floor(t * 12);
+  for (let j = 0; j < R; j++){
+    const lines = TONES.map(() => []);
+    const y = ((j + 0.5) * fs - cy) / S;
+    for (let i = 0; i < C; i++){
+      const x = ((i + 0.5) * cw - cx) / S;
+      let tone = -1, lum = 0;
+      const ax = Math.abs(x);
+      const base = ax < 1 ? Math.pow(1 - x * x, 0.75) : 0;
+      const top = -(0.58 * lid) * base + lidShift * base - 0.02;
+      const bot = (0.40 * (0.55 + 0.45 * lid)) * Math.pow(Math.max(0, 1 - x * x), 0.9) + lidShift * 0.5 * base;
+      const inside = ax < 1 && y > top && y < bot && lid > 0.03;
+      if (inside){
+        const rr = x * x + y * y, Rb = 1.06;
+        const z = Math.sqrt(Math.max(0, Rb * Rb - rr)) / Rb;
+        const nx = x / Rb, ny = y / Rb;
+        const d = nx * gx + ny * gy + z * gz;
+        const edge = Math.min(y - top, bot - y) / 0.12;         // closeness to lids
+        const shade = clamp(edge, 0, 1);
+        if (d > cosPup){
+          // pupil, with a highlight
+          const hx = x - (gx * 0.98 - 0.09), hy = y - (gy * 0.98 - 0.11);
+          if (hx * hx + hy * hy < 0.0028 * st.pupil){ tone = 4; lum = 0.95; }
+          else { tone = 0; lum = 0.05 + 0.04 * hash(i, j + tf); }
+        } else if (d > cosIris){
+          const px = nx * e1x + z * e1z, py = nx * e2x + ny * e2y + z * e2z;
+          const th = Math.atan2(py, px);
+          const radial = (Math.acos(clamp(d, -1, 1)) - pupR) / (irisR - pupR); // 0 at pupil, 1 at limbus
+          let s = 0.5 + 0.5 * Math.sin(th * 26 + 2.2 * Math.sin(th * 7 + radial * 3));
+          s = s * 0.7 + 0.3 * hash(Math.floor(th * 40), Math.floor(radial * 6));
+          if (d < cosLimb){ tone = 0; lum = 0.25; }
+          else if (radial < 0.18){ tone = 1; lum = 0.45; }
+          else if (s > 0.78){ tone = 4; lum = 0.55 + 0.4 * s; }
+          else if (s > 0.25){ tone = 2; lum = 0.55 + 0.45 * s; }
+          else { tone = 3; lum = 0.45 + 0.3 * s; }
+          lum *= 0.6 + 0.4 * shade;
+        } else {
+          // sclera
+          let l = 0.18 + 0.5 * z;
+          l *= 0.3 + 0.7 * shade;
+          const v = Math.sin(x * 14 + Math.sin(y * 9) * 2.4) * Math.sin(y * 17 + Math.sin(x * 6) * 2.1);
+          const far = 1 - d;
+          if (Math.abs(v) < 0.05 + far * 0.07 && far > 0.35){ tone = 2; lum = l * 0.9; }
+          else if (shade < 0.35){ tone = 1; lum = l * 0.8; }
+          else { tone = 5; lum = l; }
+        }
+      } else {
+        // skin, lid edge and lashes
+        const dTop = top - y, dBot = y - bot;
+        if (ax < 1.05 && dTop > 0 && dTop < 0.07 && lid > 0.03){ tone = 0; lum = 0.75; }
+        else if (ax < 1.05 && dBot > 0 && dBot < 0.035){ tone = 1; lum = 0.55; }
+        else {
+          const r = Math.hypot(x * 0.8, y * 1.3);
+          const fold = Math.abs(y - (top - 0.22 * base - 0.08));
+          let l = clamp(0.5 - r * 0.28, 0, 0.5) + (fold < 0.03 && ax < 0.95 ? 0.35 : 0);
+          const n = hash(i, j);
+          if (n > 0.68 + r * 0.1){ tone = n > 0.95 ? 5 : (n > 0.83 ? 1 : 0); lum = l * (0.6 + n * 0.6); }
+        }
+        if (lid <= 0.03 && Math.abs(y - 0.05) < 0.05 && ax < 1){ tone = 0; lum = 0.8; }
+      }
+      if (tone < 0 || lum < 0.04) continue;
+      let k = Math.floor(clamp(lum + (hash(i + tf, j) - 0.5) * 0.08, 0, 0.999) * RAMP.length);
+      let ch = RAMP[k];
+      if (gl > 0.2 && hash(i * 1.7, j + tf) < gl * 0.06) ch = '#@%&$!/\\'[Math.floor(hash(i, tf) * 8)];
+      if (ch === ' ') continue;
+      const line = lines[tone];
+      const col = clamp(i + shiftRow[j], 0, C - 1);
+      line[col] = ch;
+    }
+    for (let k = 0; k < TONES.length; k++){
+      const a = lines[k]; let s = '';
+      for (let q = 0; q < C; q++) s += a[q] || ' ';
+      rows[k][j] = s;
+    }
+  }
+  // draw: chromatic offset ghost first, then layers
+  if (gl > 0.15){
+    ctx.globalAlpha = 0.35 * gl;
+    ctx.fillStyle = '#00e5ff';
+    for (let j = 0; j < R; j++) ctx.fillText(rows[2][j], -2 * gl * cw, j * fs);
+    ctx.globalAlpha = 1;
+  }
+  for (let k = 0; k < TONES.length; k++){
+    ctx.fillStyle = TONES[k];
+    const ox = (k === 2 || k === 3) && gl > 0.15 ? 1.5 * gl * cw : 0;
+    for (let j = 0; j < R; j++) ctx.fillText(rows[k][j], ox, j * fs);
+  }
+}
+
+/* ---------- animation ---------- */
+let last = now();
+function tick(){
+  const t = now(), dt = Math.min(0.05, t - last); last = t;
+  // idle wander
+  if (!cam.on && t - st.lastInput > 3.5){
+    st.src = 'IDLE';
+    if (hash(Math.floor(t * 0.8), 7) > 0.5 && frac(t * 0.8) < dt * 0.8 + 0.001){
+      st.tYaw = (Math.random() - 0.5) * 1.0; st.tPitch = (Math.random() - 0.5) * 0.6;
+    }
+  }
+  const k = 1 - Math.exp(-dt * (cam.on ? 14 : 10));
+  st.yaw += (st.tYaw - st.yaw) * k;
+  st.pitch += (st.tPitch - st.pitch) * k;
+  st.pupil += (clamp(st.tPupil, 0.6, 1.6) - st.pupil) * (1 - Math.exp(-dt * 4));
+  // blinking
+  let lidTarget = 1 - Math.max(0, st.pitch) * 0.25;
+  if (cam.on && cam.face){
+    lidTarget = st.userBlink ? 0 : lidTarget;
+  } else {
+    if (st.blinkT < 0 && t > st.nextBlink){ st.blinkT = 0; }
+    if (st.blinkT >= 0){
+      st.blinkT += dt;
+      const p = st.blinkT / 0.22;
+      lidTarget = p < 0.5 ? 1 - p * 2 : (p - 0.5) * 2;
+      if (p >= 1){ st.blinkT = -1; st.nextBlink = t + 2 + Math.random() * 4; }
+    }
+  }
+  st.lid += (clamp(lidTarget, 0, 1) - st.lid) * (1 - Math.exp(-dt * 30));
+  // glitch / threat
+  st.threat += ((cam.on ? st.mouth : 0) - st.threat) * (1 - Math.exp(-dt * 6));
+  if (Math.random() < dt * 0.25) st.glitch = Math.max(st.glitch, 0.35 + Math.random() * 0.4);
+  st.glitch = Math.max(st.threat, st.glitch - dt * 1.6);
+  render(t);
+  hud.innerHTML =
+    `<b>[ENGINE]</b> Eye - Crimson :: 3D Spherical Ink ASCII (${C * R} glyphs)\n` +
+    `[SHADER] Gothic 3-Tone Xerox Ramp | ${fps.toFixed(0)} FPS | Source: ${st.src}\n` +
+    `[${st.src === 'CAMERA' ? 'GAZE ' : 'MOUSE'}] yaw=${st.yaw.toFixed(2)} pitch=${st.pitch.toFixed(2)} pupil=${st.pupil.toFixed(2)}` +
+    (st.threat > 0.3 ? '  <b>[OVERDRIVE]</b>' : '');
+  frames++; if (t - fpsT > 0.5){ fps = frames / (t - fpsT); frames = 0; fpsT = t; }
+  requestAnimationFrame(tick);
+}
+let fps = 60, frames = 0, fpsT = now();
+requestAnimationFrame(tick);
+
+/* ---------- camera eye tracking (MediaPipe Face Mesh) ---------- */
+const cam = { on: false, face: false, mesh: null, base: null, calib: [], flip: false, busy: false };
+const btnCam = document.getElementById('btnCam'), btnCal = document.getElementById('btnCal');
+const btnPrev = document.getElementById('btnPrev'), btnFlip = document.getElementById('btnFlip');
+const sens = document.getElementById('sens'), sensWrap = document.getElementById('sensWrap');
+
+function loadScript(src){
+  return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.crossOrigin = 'anonymous';
+    s.onload = res; s.onerror = () => rej(new Error('load')); document.head.appendChild(s); });
+}
+
+function measure(L){
+  const eye = (a, b, tp, bt, iris) => {
+    const A = L[a], B = L[b], T = L[tp], Bo = L[bt], I = L[iris];
+    const minX = Math.min(A.x, B.x), maxX = Math.max(A.x, B.x), w = maxX - minX || 1e-4;
+    return { h: (I.x - minX) / w, v: (I.y - T.y) / ((Bo.y - T.y) || 1e-4), ear: (Bo.y - T.y) / w };
+  };
+  const e1 = eye(33, 133, 159, 145, 468), e2 = eye(362, 263, 386, 374, 473);
+  const fw = Math.hypot(L[454].x - L[234].x, L[454].y - L[234].y) || 1e-4;
+  const midX = (L[234].x + L[454].x) / 2, eyeMidY = (L[159].y + L[386].y) / 2;
+  return {
+    h: (e1.h + e2.h) / 2, v: (e1.v + e2.v) / 2, ear: (e1.ear + e2.ear) / 2,
+    hx: (L[1].x - midX) / fw, hy: (L[1].y - eyeMidY) / fw,
+    mouth: Math.hypot(L[13].x - L[14].x, L[13].y - L[14].y) / fw
+  };
+}
+
+function onResults(r){
+  const L = r.multiFaceLandmarks && r.multiFaceLandmarks[0];
+  if (!L || L.length < 478){ cam.face = false; msg.textContent = 'ما أشوف وجهك… قرّب الجوال وخلّ الإضاءة على وجهك'; return; }
+  cam.face = true;
+  const m = measure(L);
+  if (!cam.base){
+    cam.calib.push(m);
+    msg.textContent = 'ثبّت نظرك على وسط الشاشة… جاري المعايرة';
+    if (cam.calib.length >= 25){
+      const avg = {}; for (const key of Object.keys(m)) avg[key] = cam.calib.reduce((s, o) => s + o[key], 0) / cam.calib.length;
+      cam.base = avg; cam.calib = [];
+      msg.textContent = 'تمام! حرّك عيونك أو راسك والعين بتلحقك — افتح فمك وشوف وش يصير';
+    }
+    return;
+  }
+  const b = cam.base, g = +sens.value, dir = cam.flip ? 1 : -1;
+  const rawX = (m.h - b.h) * 4.2 + (m.hx - b.hx) * 2.4;
+  const rawY = (m.v - b.v) * 2.6 + (m.hy - b.hy) * 2.2;
+  st.tYaw = clamp(dir * rawX * g, -0.8, 0.8);
+  st.tPitch = clamp(rawY * g, -0.6, 0.6);
+  st.userBlink = m.ear < b.ear * 0.55;
+  st.mouth = clamp((m.mouth - b.mouth - 0.04) * 6, 0, 1);
+  st.tPupil = 1 + st.mouth * 0.5;
+  st.lastInput = now();
+}
+
+async function startCam(){
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+    msg.textContent = 'المتصفح ما يسمح بالكاميرا هنا — افتحي الصفحة من رابط https';
+    return;
+  }
+  btnCam.disabled = true; msg.textContent = 'جاري طلب إذن الكاميرا…';
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+  } catch (e) {
+    btnCam.disabled = false;
+    msg.textContent = 'ما تم السماح بالكاميرا — اسمحي لها من إعدادات المتصفح وجربي مرة ثانية';
+    return;
+  }
+  video.srcObject = stream; await video.play();
+  video.classList.add('show');
+  msg.textContent = 'جاري تحميل نموذج تتبع العين…';
+  try {
+    if (!window.FaceMesh) await loadScript(`https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@${FM_VER}/face_mesh.js`);
+    cam.mesh = new FaceMesh({ locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@${FM_VER}/${f}` });
+    cam.mesh.setOptions({ maxNumFaces: 1, refineLandmarks: true, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+    cam.mesh.onResults(onResults);
+    await cam.mesh.initialize();
+  } catch (e) {
+    msg.textContent = 'تعذّر تحميل نموذج التتبع — تأكدي من الإنترنت';
+    btnCam.disabled = false; return;
+  }
+  cam.on = true; st.src = 'CAMERA';
+  btnCam.textContent = 'إيقاف الكاميرا'; btnCam.disabled = false; btnCam.classList.remove('main');
+  btnCal.hidden = btnPrev.hidden = btnFlip.hidden = sensWrap.hidden = false;
+  loop();
+}
+async function loop(){
+  if (!cam.on) return;
+  if (!cam.busy && video.readyState >= 2){
+    cam.busy = true;
+    try { await cam.mesh.send({ image: video }); } catch (e) {}
+    cam.busy = false;
+  }
+  requestAnimationFrame(loop);
+}
+function stopCam(){
+  cam.on = false; cam.face = false; cam.base = null; cam.calib = []; st.userBlink = false; st.mouth = 0;
+  const s = video.srcObject; if (s) s.getTracks().forEach(t => t.stop());
+  video.srcObject = null; video.classList.remove('show');
+  btnCam.textContent = 'شغّل الكاميرا'; btnCam.classList.add('main');
+  btnCal.hidden = btnPrev.hidden = btnFlip.hidden = sensWrap.hidden = true;
+  msg.textContent = 'حرّك الماوس أو إصبعك — أو شغّل الكاميرا وخلّ العين تلحق عيونك';
+}
+btnCam.addEventListener('click', () => cam.on ? stopCam() : startCam());
+btnCal.addEventListener('click', () => { cam.base = null; cam.calib = []; });
+btnPrev.addEventListener('click', () => { const s = video.classList.toggle('show'); btnPrev.textContent = s ? 'إخفاء الكاميرا' : 'إظهار الكاميرا'; });
+btnFlip.addEventListener('click', () => { cam.flip = !cam.flip; });
+}
+</script>
+</body>
+</html>
